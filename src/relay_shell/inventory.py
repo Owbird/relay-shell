@@ -13,6 +13,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .errors import RelayError
+
 __all__ = ["HostSpec", "Inventory"]
 
 
@@ -26,6 +28,7 @@ class HostSpec:
     jump: str | None = None
     known_hosts: str | None = None
     source: str = "explicit"
+    encrypted_key: bytes | None = field(default=None, repr=False)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -151,6 +154,24 @@ class Inventory:
     # file declares even when an inventory entry overrides them.
     _ssh_config_hosts: dict[str, HostSpec] = field(default_factory=dict)
 
+    postgres: bool = False
+    postgres_ready: bool = False
+
+    def replace_postgres(self, hosts: dict[str, HostSpec] | None) -> None:
+        self._hosts = hosts if hosts is not None else {}
+        self.postgres_ready = hosts is not None
+
+    def postgres_chain(self, target: str) -> tuple[HostSpec, ...]:
+        """Resolve a managed target and its jump hosts in dial order."""
+        if not self.postgres_ready:
+            raise RelayError("PostgreSQL inventory unavailable")
+        if target not in self._hosts:
+            raise RelayError("SSH target must be an alias in the PostgreSQL inventory")
+        chain = [self._hosts[target]]
+        while jump := chain[-1].jump:
+            chain.append(self._hosts[jump])
+        return tuple(reversed(chain))
+
     def load(self) -> Inventory:
         ssh_config_hosts = _parse_ssh_config(_expand(self.ssh_config))
         merged = dict(ssh_config_hosts)
@@ -169,6 +190,8 @@ class Inventory:
         ``ssh-config`` MCP resource use it so an absent file is a ``None``
         check instead of a late ``FileNotFoundError``.
         """
+        if self.postgres:
+            return None
         p = _expand(self.ssh_config)
         return str(p) if p.is_file() else None
 

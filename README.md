@@ -66,7 +66,7 @@ needs independently retained off-host evidence. See the
 | `ssh_check` | Probe connectivity across the inventory or a host list. |
 | `ssh_fanout` | Run one command on many hosts in parallel; per-host exit codes in one JSON. |
 | `ssh_keyscan` | Fetch host keys with `ssh-keyscan` to pre-populate `known_hosts`. |
-| `ssh_hosts` | Show the resolved inventory (`~/.ssh/config` plus the inventory file). |
+| `ssh_hosts` | Show the configured inventory (PostgreSQL or OpenSSH config plus JSON). |
 
 | Sessions (local and SSH PTY) | Purpose |
 |------|---------|

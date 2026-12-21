@@ -173,7 +173,8 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `outcome` | Per-call failure flag: the runner marks a refused, confirmation-pending, failed or timed-out call, and the server's `call_tool` sets `isError` on its result ([ADR 0016](adr/0016-protocol-error-flag.md)). |
 | `sessions` | Local PTY transport + transport-agnostic session registry. |
 | `shelltools` | One-shot command/script execution (no PTY). |
-| `inventory` | `~/.ssh/config` + JSON inventory parsing and resolution. |
+| `inventory` | OpenSSH config and JSON parsing, PostgreSQL snapshots, and SSH target resolution. |
+| `postgres_inventory` | Bounded PostgreSQL polling, snapshot validation, and in-memory import of alias-bound Fernet credentials. The MCP transport lifespan owns the connection and polling task. |
 | `sshpool` | asyncssh connection cache, exec, SFTP, forwarding, PTY adapter. |
 | `auth` | Package for the optional OAuth 2.1 surface (HTTP only); re-exports the provider and its builders. |
 | `auth/oauth` | Optional file-backed OAuth 2.1 provider (HTTP only). |

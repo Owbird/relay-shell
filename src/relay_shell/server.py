@@ -34,7 +34,7 @@ import signal
 import socket
 import stat
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +84,7 @@ from .notices import (
 from .outcome import FAILED_PREFIXES, mark_failed, track
 from .patterns import PATTERNS_VERSION
 from .policy import Policy, PolicyDecision, Tier, classify, is_read_only_tool
+from .postgres_inventory import PostgresInventory, load_cipher
 from .redaction import SHELL_FIELDS, redact_args, redact_args_counted
 from .sessions import (
     LocalPtyTransport,
@@ -722,13 +723,24 @@ class Relay:
             if settings.confirm_tier3
             else None
         )
-        self.inventory = Inventory(settings.ssh_config, settings.inventory).load()
+        dsn = settings.inventory_postgres_dsn.get_secret_value()
+        if bool(dsn) != bool(settings.inventory_key_file):
+            raise RelayError("PostgreSQL inventory requires both a DSN and an encryption key file")
+        if dsn and not dsn.startswith(("postgresql://", "postgres://")):
+            raise RelayError("PostgreSQL inventory DSN must be a PostgreSQL URI")
+        cipher = load_cipher(settings.inventory_key_file) if dsn else None
+        self.inventory = Inventory(settings.ssh_config, settings.inventory, postgres=bool(dsn))
+        if not dsn:
+            self.inventory.load()
         self.sessions = SessionRegistry(
             settings.max_sessions,
             settings.session_idle_timeout,
             settings.session_buffer_bytes,
         )
-        self.ssh = SshPool(settings=settings, inventory=self.inventory)
+        self.ssh = SshPool(settings=settings, inventory=self.inventory, inventory_cipher=cipher)
+        self.postgres_inventory = (
+            PostgresInventory(dsn, settings.inventory_refresh_seconds, self.ssh) if dsn else None
+        )
         self.sudo_binary = _find_sudo_binary()
         self.metrics = Metrics()
         # Gauges are read live at scrape time so /metrics matches the registries.
@@ -767,6 +779,8 @@ class Relay:
         expanded as the store expands it. Readiness reports; it never refuses a call.
         """
         checks: dict[str, bool] = {"audit": not self.audit.degraded}
+        if self.postgres_inventory is not None:
+            checks["postgres_inventory"] = self.inventory.postgres_ready
         if self.settings.transport == "http" and self.settings.auth_enabled:
             state_dir = str(Path(self.settings.auth_state_dir).expanduser())
             checks["auth_state"] = _private_dir_usable(state_dir)
@@ -1295,6 +1309,8 @@ class Relay:
         server default), so the audit record states what was enforced, including an
         inventory override that the per-call argument alone would not show.
         """
+        if self.inventory.postgres:
+            return "strict"
         try:
             inventory_mode = self.inventory.resolve(host).known_hosts
         except Exception:  # noqa: BLE001 - audit helper must never fail the call
@@ -1418,6 +1434,25 @@ def build_server(settings: Settings | None = None) -> MCPServer:
     server_kwargs: dict[str, Any] = {
         "instructions": _INSTRUCTIONS,
     }
+    if (postgres := app.postgres_inventory) is not None:
+
+        @contextlib.asynccontextmanager
+        async def inventory_lifespan(_: MCPServer[Any]) -> AsyncIterator[None]:
+            watcher: asyncio.Task[None] | None = None
+            try:
+                await postgres.refresh()
+                watcher = asyncio.create_task(postgres.watch())
+                yield
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
+                postgres.close()
+                await app.ssh.replace_postgres_inventory(None)
+
+        server_kwargs["lifespan"] = inventory_lifespan
+
     if cfg.transport == "http" and cfg.auth_enabled:
         from .auth import build_auth_settings, make_oauth_provider
 
@@ -2308,9 +2343,11 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
     @mcp.tool(annotations=_tool_annotations("ssh_hosts"))
     async def ssh_hosts(ctx: Context | None = None) -> str:
-        """Show the resolved host inventory (ssh_config + inventory file)."""
+        """Show the resolved host inventory for the configured backend."""
 
         async def _work() -> tuple[str, int | None]:
+            if app.inventory.postgres and not app.inventory.postgres_ready:
+                raise RelayError("PostgreSQL inventory unavailable")
             rows = [h.as_dict() for h in app.inventory.hosts()]
             return (json.dumps(rows, indent=2) if rows else "[]", None)
 
@@ -2649,16 +2686,17 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         name="inventory_host",
         title="Single host spec",
         description=(
-            "Resolved spec for one inventory entry (or a passthrough spec the "
-            "ssh layer would accept) as JSON. Audit records this read as "
+            "Resolved spec for one inventory entry as JSON. File mode supports "
+            "passthrough specs. Audit records this read as "
             'tool="resource:inventory_host" with the host in args (so redaction '
             "runs and the tool-name cardinality stays bounded)."
         ),
         mime_type="application/json",
     )
     def _resource_inventory_host(host: str) -> str:
-        spec = app.inventory.resolve(host).as_dict()
-        body = json.dumps(spec, default=str)
+        spec = app.inventory.resolve(host)
+        entry = spec.as_dict() if not app.inventory.postgres or spec.source == "postgres" else None
+        body = json.dumps(entry, default=str)
         body = truncate(body, _resource_cap)
         _audit_resource_read("inventory_host", body, args={"host": host})
         return body
@@ -2842,8 +2880,8 @@ A typical loop:
 
 Working with a fleet
 --------------------
-- ssh_hosts    list the resolved inventory (~/.ssh/config + the optional
-               inventory file).
+- ssh_hosts    list the configured inventory (PostgreSQL, or ssh_config
+               with an optional JSON inventory file).
 - ssh_check    probe connectivity (whole inventory, or a host list).
 - ssh_fanout   run one command across many hosts; per-host exit codes in one
                JSON object.

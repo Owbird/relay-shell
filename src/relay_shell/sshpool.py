@@ -24,9 +24,11 @@ from pathlib import Path
 from typing import Any
 
 import asyncssh
+from cryptography.fernet import Fernet
 
 from .errors import ForwardError, OutcomeUnknownError, RelayError, SessionError
 from .inventory import HostSpec, Inventory
+from .postgres_inventory import import_key
 from .util import CaptureBudget, StreamCapture, gen_id, prepend
 
 __all__ = ["EXIT_UNKNOWN", "ForwardHandle", "SshPool", "SshProcessTransport"]
@@ -180,6 +182,12 @@ class _ConnEntry:
     # idle reaper never evicts an entry with pins > 0: a long-lived holder connects
     # once and drives channels directly, never refreshing last_used.
     pins: int = 0
+    tunnels: tuple[Any, ...] = ()
+
+    def close(self) -> None:
+        for conn in (self.conn, *reversed(self.tunnels)):
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 class SshProcessTransport:
@@ -257,17 +265,81 @@ class SshProcessTransport:
                 await self._pool._unpin(self._entry)
 
 
+type _PoolKey = str | tuple[HostSpec, ...]
+
+
 @dataclass
 class SshPool:
     settings: Any
     inventory: Inventory
-    _conns: dict[str, _ConnEntry] = field(default_factory=dict)
+    _conns: dict[_PoolKey, _ConnEntry] = field(default_factory=dict)
     _forwards: dict[str, ForwardHandle] = field(default_factory=dict)
     # In-flight connect() futures keyed by connection key, so concurrent callers for
     # one target share a single ``asyncssh.connect``. Otherwise both would miss the
     # cache and dial, and the second would silently leak the first connection.
-    _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
+    _pending: dict[_PoolKey, asyncio.Future[Any]] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    inventory_cipher: Fernet | None = field(default=None, repr=False)
+
+    async def replace_postgres_inventory(self, hosts: dict[str, HostSpec] | None) -> None:
+        def obsolete(key: _PoolKey) -> bool:
+            return isinstance(key, tuple) and (
+                hosts is None or any(hosts.get(spec.name) != spec for spec in key)
+            )
+
+        async with self._lock:
+            self.inventory.replace_postgres(hosts)
+            for key in list(self._pending):
+                if obsolete(key):
+                    future = self._pending.pop(key)
+                    future.set_exception(RelayError("SSH inventory changed during connection"))
+            for key in list(self._conns):
+                if obsolete(key):
+                    entry = self._conns.pop(key)
+                    for fid, handle in list(self._forwards.items()):
+                        if handle.entry is entry:
+                            self._forwards.pop(fid)
+                            with contextlib.suppress(Exception):
+                                handle.listener.close()
+                    entry.close()
+
+    async def _dial_managed(
+        self,
+        chain: tuple[HostSpec, ...],
+        connect_timeout: int,
+        pending: asyncio.Future[Any],
+    ) -> _ConnEntry:
+        cipher = self.inventory_cipher
+        if cipher is None:
+            raise RelayError("PostgreSQL SSH inventory encryption key is unavailable")
+        opened: list[Any] = []
+        try:
+            async with asyncio.timeout(connect_timeout or self.settings.ssh_connect_timeout):
+                for spec in chain:
+                    if pending.done():
+                        pending.result()
+                    key = import_key(cipher, spec)
+                    conn = await asyncssh.connect(
+                        spec.hostname,
+                        username=spec.user,
+                        port=spec.port,
+                        client_keys=[key],
+                        config=None,
+                        agent_path=None,
+                        preferred_auth="publickey",
+                        gss_auth=False,
+                        gss_kex=False,
+                        known_hosts=self._known_hosts_arg("strict"),
+                        keepalive_interval=self.settings.ssh_keepalive,
+                        tunnel=opened[-1] if opened else None,
+                    )
+                    opened.append(conn)
+            return _ConnEntry(conn=opened[-1], tunnels=tuple(opened[:-1]))
+        except BaseException:
+            for conn in reversed(opened):
+                with contextlib.suppress(Exception):
+                    conn.close()
+            raise
 
     async def _sweep_conns(self) -> None:
         """Evict closed or idle connections from the cache.
@@ -279,7 +351,7 @@ class SshPool:
         """
         timeout = float(getattr(self.settings, "ssh_idle_timeout", 0) or 0)
         now = time.monotonic()
-        doomed: list[Any] = []
+        doomed: list[_ConnEntry] = []
         async with self._lock:
             for key in list(self._conns):
                 entry = self._conns[key]
@@ -291,12 +363,11 @@ class SshPool:
                 # regardless of pins and is purged.
                 idle_evict = timeout > 0 and entry.pins == 0 and now - entry.last_used > timeout
                 if closed or idle_evict:
-                    doomed.append(self._conns.pop(key).conn)
-        for conn in doomed:
-            with contextlib.suppress(Exception):
-                conn.close()
+                    doomed.append(self._conns.pop(key))
+        for entry in doomed:
+            entry.close()
 
-    def _select_conn_evictions(self, need: int) -> list[str]:
+    def _select_conn_evictions(self, need: int) -> list[_PoolKey]:
         """Keys of the least-recently-used *unpinned* cached connections to drop
         so inserting ``need`` more entries keeps ``_conns`` within ``max_conns``.
 
@@ -390,7 +461,12 @@ class SshPool:
         jump: str = "",
         connect_timeout: int = 0,
     ) -> Any:
-        spec: HostSpec = self.inventory.resolve(target)
+        chain = self.inventory.postgres_chain(target) if self.inventory.postgres else ()
+        if chain and (
+            user or port or key_path or jump or known_hosts.lower() not in {"", "strict"}
+        ):
+            raise RelayError("PostgreSQL SSH inventory controls connection settings and keys")
+        spec = chain[-1] if chain else self.inventory.resolve(target)
         if not self.inventory.knows(target):
             # A passthrough target (``host`` or ``user@host``) is caller input.
             _check_ssh_tokens(
@@ -418,7 +494,9 @@ class SshPool:
                 f"{self.settings.ssh_known_hosts!r}; refused "
                 "(RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false)"
             )
-        key = _conn_key(spec.hostname, eff_user or None, eff_port or None, mode, eff_key, eff_jump)
+        key: _PoolKey = chain or _conn_key(
+            spec.hostname, eff_user or None, eff_port or None, mode, eff_key, eff_jump
+        )
 
         await self._sweep_conns()
         # Cache lookup and single-flight claim happen together under the lock. If
@@ -428,6 +506,8 @@ class SshPool:
         other_future: asyncio.Future[Any] | None = None
         own_future: asyncio.Future[Any] | None = None
         async with self._lock:
+            if chain and self.inventory.postgres_chain(target) != chain:
+                raise RelayError("SSH inventory changed during connection")
             entry = self._conns.get(key)
             if entry is not None and not entry.conn.is_closed():
                 entry.last_used = time.monotonic()
@@ -445,7 +525,13 @@ class SshPool:
             # Shield: task.cancel() cancels the awaited future, which unshielded
             # would be the shared one and poison every other waiter and the owner.
             try:
-                return await asyncio.shield(other_future)
+                conn = await asyncio.shield(other_future)
+                if chain:
+                    async with self._lock:
+                        cached = self._conns.get(key)
+                        if cached is None or cached.conn is not conn:
+                            raise RelayError("SSH inventory changed during connection")
+                return conn
             except _OwnerCancelled:
                 # The owner was cancelled, this waiter was not: retry (one waiter
                 # becomes the new owner).
@@ -463,37 +549,40 @@ class SshPool:
             # Everything that can raise or be cancelled after the slot is claimed
             # stays inside this try, so the slot is always released and later
             # callers never wait on an unresolved future.
-            #
-            # accept-new verifies hosts it has seen before; only a first contact is
-            # accepted unverified (and recorded below).
-            known = (
-                await asyncio.to_thread(
-                    _host_is_known, _known_hosts_path(), spec.hostname, eff_port
+            if chain:
+                opened = await self._dial_managed(chain, connect_timeout, own_future)
+            else:
+                # accept-new verifies hosts it has seen before; only a first contact is
+                # accepted unverified (and recorded below).
+                known = (
+                    await asyncio.to_thread(
+                        _host_is_known, _known_hosts_path(), spec.hostname, eff_port
+                    )
+                    if mode == "accept-new"
+                    else False
                 )
-                if mode == "accept-new"
-                else False
-            )
-            opts: dict[str, Any] = {
-                "known_hosts": self._known_hosts_arg(mode, known),
-                "connect_timeout": connect_timeout or self.settings.ssh_connect_timeout,
-            }
-            if self.settings.ssh_keepalive:
-                opts["keepalive_interval"] = self.settings.ssh_keepalive
-            if eff_user:
-                opts["username"] = eff_user
-            if eff_port:
-                opts["port"] = eff_port
-            if eff_key:
-                opts["client_keys"] = [str(Path(eff_key).expanduser())]
-            if eff_jump:
-                opts["tunnel"] = eff_jump
-            cfg = self.inventory.ssh_config_file
-            if cfg:
-                opts["config"] = [cfg]
+                opts: dict[str, Any] = {
+                    "known_hosts": self._known_hosts_arg(mode, known),
+                    "connect_timeout": connect_timeout or self.settings.ssh_connect_timeout,
+                }
+                if self.settings.ssh_keepalive:
+                    opts["keepalive_interval"] = self.settings.ssh_keepalive
+                if eff_user:
+                    opts["username"] = eff_user
+                if eff_port:
+                    opts["port"] = eff_port
+                if eff_key:
+                    opts["client_keys"] = [str(Path(eff_key).expanduser())]
+                if eff_jump:
+                    opts["tunnel"] = eff_jump
+                cfg = self.inventory.ssh_config_file
+                if cfg:
+                    opts["config"] = [cfg]
 
-            conn = await asyncssh.connect(spec.hostname, **opts)
-            if mode == "accept-new" and not known:
-                await self._persist_host_key(conn, spec.hostname, eff_port or None)
+                conn = await asyncssh.connect(spec.hostname, **opts)
+                if mode == "accept-new" and not known:
+                    await self._persist_host_key(conn, spec.hostname, eff_port or None)
+                opened = _ConnEntry(conn=conn)
         except BaseException as exc:
             # Including CancelledError: clear the slot so a later caller can retry.
             # Pop only OUR slot: if close_all raced and a new caller installed a
@@ -507,31 +596,33 @@ class SshPool:
                     _OwnerCancelled() if isinstance(exc, asyncio.CancelledError) else exc
                 )
             raise
-        # If the future was cancelled out from under us (only ``close_all`` does
-        # this) discard the connection rather than cache it after the registry
-        # was cleared, and surface the cancellation.
-        if own_future.cancelled():
-            with contextlib.suppress(Exception):
-                conn.close()
+        doomed: list[_ConnEntry] = []
+        try:
+            async with self._lock:
+                if self._pending.get(key) is not own_future:
+                    if own_future.cancelled():
+                        raise asyncio.CancelledError("SshPool was closed while connecting")
+                    raise RelayError("SSH inventory changed during connection")
+                # Enforce max_conns before caching; evictees are closed outside the lock.
+                need = 0 if key in self._conns else 1
+                for evict_key in self._select_conn_evictions(need):
+                    doomed.append(self._conns.pop(evict_key))
+                self._conns[key] = opened
+                self._pending.pop(key)
+                own_future.set_result(opened.conn)
+        except BaseException as exc:
+            opened.close()
             async with self._lock:
                 if self._pending.get(key) is own_future:
                     self._pending.pop(key, None)
-            raise asyncio.CancelledError("SshPool was closed while connecting")
-        doomed: list[Any] = []
-        async with self._lock:
-            # Enforce max_conns before caching; evictees are closed outside the
-            # lock. `need` is 0 when overwriting an existing key, 1 for a fresh one.
-            need = 0 if key in self._conns else 1
-            for evict_key in self._select_conn_evictions(need):
-                doomed.append(self._conns.pop(evict_key).conn)
-            self._conns[key] = _ConnEntry(conn=conn)
-            if self._pending.get(key) is own_future:
-                self._pending.pop(key, None)
-        own_future.set_result(conn)
+                if not own_future.done():
+                    own_future.set_exception(
+                        _OwnerCancelled() if isinstance(exc, asyncio.CancelledError) else exc
+                    )
+            raise
         for dead in doomed:
-            with contextlib.suppress(Exception):
-                dead.close()
-        return conn
+            dead.close()
+        return opened.conn
 
     async def run(
         self,
@@ -811,6 +902,10 @@ class SshPool:
                     fid, "dynamic", spec, listener.get_port(), "socks", listener, entry
                 )
             async with self._lock:
+                if self.inventory.postgres and (
+                    entry is None or not any(e is entry for e in self._conns.values())
+                ):
+                    raise ForwardError("SSH inventory changed while opening the forward")
                 if len(self._forwards) >= cap:
                     with contextlib.suppress(Exception):
                         listener.close()
@@ -872,5 +967,4 @@ class SshPool:
             with contextlib.suppress(Exception):
                 handle.listener.close()
         for entry in entries:
-            with contextlib.suppress(Exception):
-                entry.conn.close()
+            entry.close()

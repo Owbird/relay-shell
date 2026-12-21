@@ -610,6 +610,69 @@ sweep). Long-running deployments that fan out across a large host
 inventory should leave the reaper on so a long-lived server does not
 accumulate idle handles.
 
+### 7.1 PostgreSQL SSH inventory
+
+Apply [the inventory schema](../deploy/postgres/inventory.sql) with a database owner. Give
+the relay's dedicated database role `USAGE` on `relay_shell` and `SELECT` on
+`relay_shell.ssh_inventory`. Use a separate operator role to manage rows. The role that
+writes inventory controls which verified SSH endpoint and account an alias reaches.
+The alias binding rejects credentials copied between different aliases. A
+database writer can still restore a previous encrypted credential for the same
+alias. Revoke retired SSH public keys on the hosts during rotation.
+
+Set `RELAY_SHELL_INVENTORY_POSTGRES_DSN` to a PostgreSQL URI and
+`RELAY_SHELL_INVENTORY_KEY_FILE` to a service-readable Fernet key file. Keep the key file
+outside the database and its backups with permissions such as `0600`. TCP connections
+verify the PostgreSQL hostname and CA. Use a system-trusted CA or set `PGSSLROOTCERT`
+to a trusted CA file. A local Unix socket can use a DSN such as
+`postgresql:///database?host=/run/postgresql&user=relay_inventory`.
+
+Generate the inventory encryption key once and store it in the key file using
+`cryptography.fernet.Fernet.generate_key()`. Each row stores the SSH alias, hostname or
+IP address, SSH user, port, optional jump alias, and an alias-bound Fernet token.
+In the trusted enrollment process, produce the `bytea` value from an existing SSH
+private key and write it with a parameterized PostgreSQL query.
+
+~~~python
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+
+cipher = Fernet(Path(key_file).read_bytes().strip())
+encrypted_key = cipher.encrypt(alias.encode("ascii") + b"\x00" + Path(ssh_key_path).read_bytes())
+await connection.execute(
+    """INSERT INTO relay_shell.ssh_inventory
+       (alias, hostname, ssh_user, port, jump_alias, encrypted_key)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (alias) DO UPDATE SET
+          hostname = EXCLUDED.hostname, ssh_user = EXCLUDED.ssh_user,
+          port = EXCLUDED.port, jump_alias = EXCLUDED.jump_alias,
+          encrypted_key = EXCLUDED.encrypted_key""",
+    alias,
+    hostname,
+    ssh_user,
+    port,
+    jump_alias,
+    encrypted_key,
+)
+~~~
+
+PostgreSQL mode uses registered aliases and inventory connection settings. Preload the
+verified host keys for each target and jump host in the relay account's
+`~/.ssh/known_hosts`. AsyncSSH authenticates with the stored key, decrypted in the
+relay process when opening a connection. The relay polls every five seconds by default
+and supports up to 1,000 hosts, eight jump hops per target, and 16 KiB per encrypted key.
+Put related row edits in a single transaction. Polling closes SSH connections and their
+active channels and forwards when a target or any hop changes or disappears.
+Use the existing unknown-outcome handling to reconcile interrupted remote mutations.
+
+A failed refresh clears the managed inventory and closes its connections. Polling
+recovers when PostgreSQL returns a valid snapshot. HTTP `/readyz` reports
+`postgres_inventory` while this mode is enabled. The encryption key is loaded at server
+construction. For encryption-key rotation, re-encrypt the rows with the new key and
+restart the service with its matching key file. To return to file mode, clear both
+PostgreSQL inventory settings and restart with the existing OpenSSH and JSON files.
+
 ## 8. Policy posture
 
 The default is `open` with no deny list and no confirmation step, so **no command is refused
@@ -845,6 +908,9 @@ annotated template. Every setting, with its default:
 | `SECCOMP_NOTIFY_CAP` | `256` | 1..65536 | §6b |
 | `SSH_CONFIG` | `~/.ssh/config` | path | below |
 | `INVENTORY` | empty | JSON inventory path | §7 |
+| `INVENTORY_POSTGRES_DSN` | empty | PostgreSQL inventory URI | §7.1 |
+| `INVENTORY_KEY_FILE` | empty | Fernet key file path | §7.1 |
+| `INVENTORY_REFRESH_SECONDS` | `5` | 1..300 s | §7.1 |
 | `SSH_KNOWN_HOSTS` | `accept-new` | `strict`, `accept-new`, `ignore` | §7 |
 | `SSH_ALLOW_WEAKER_KNOWN_HOSTS` | `true` | bool | §7 |
 | `SSH_CONNECT_TIMEOUT` | `10` | 1..120 s | below |

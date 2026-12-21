@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 __all__ = ["Settings", "get_settings", "unknown_settings_names"]
@@ -170,6 +170,9 @@ class Settings(BaseSettings):
     # SSH
     ssh_config: str = "~/.ssh/config"
     inventory: str = ""
+    inventory_postgres_dsn: SecretStr = SecretStr("")
+    inventory_key_file: str = ""
+    inventory_refresh_seconds: int = Field(default=5, ge=1, le=300)
     ssh_known_hosts: str = "accept-new"
     # When false, a per-call `known_hosts` weaker than `ssh_known_hosts` (for
     # example `ignore` against a `strict` default) is refused at connect time, so

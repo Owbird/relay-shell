@@ -76,7 +76,8 @@ boundary (`SECURITY.md`).
 
 Conventions:
 
-- `host` is an inventory / `ssh_config` alias or `user@host`. A host that is not an
+- PostgreSQL mode uses registered aliases and stored connection options, with strict SSH host-key verification.
+- In file mode, `host` is an inventory / `ssh_config` alias or `user@host`. A host that is not an
   operator-written alias must be a plain token: letters, digits and `. _ - : % [ ]`, no
   whitespace, quotes or leading `-`; a user may use only letters, digits and `. _ -` (a
   per-call `user` and every `jump` hop are held to the same rules). Anything else is refused
@@ -329,7 +330,7 @@ Permitted in `open` and `guarded`; rejected in `readonly`.
 Tests: `tests/test_ssh_keyscan_tool.py`.
 
 ### `ssh_hosts`
-Resolved inventory (`ssh_config` + JSON inventory). Tier 0.
+Resolved inventory (PostgreSQL or OpenSSH config plus JSON). Tier 0.
 
 Tests: `tests/test_inventory.py`, `tests/test_tool_wrappers.py`.
 
@@ -484,7 +485,7 @@ they bypass `Relay.run`, the policy mode and `RELAY_SHELL_POLICY_DENY` do not ap
 | URI                                     | mime               | audit `tool`              | meaning                                                       |
 |-----------------------------------------|--------------------|---------------------------|---------------------------------------------------------------|
 | `relay-shell://inventory`               | `application/json` | `resource:inventory`      | Flat JSON list of every host in the merged inventory.         |
-| `relay-shell://inventory/{host}`        | `application/json` | `resource:inventory_host` | One host's resolved spec (passthrough for unknown alias).     |
+| `relay-shell://inventory/{host}`        | `application/json` | `resource:inventory_host` | One host's resolved spec (file mode supports passthrough).     |
 | `relay-shell://ssh-config`              | `application/json` | `resource:ssh-config`     | `{"path": "...", "aliases": [...]}` for the active ssh_config.|
 
 The audit `tool` field is **stable per resource** (no user-controlled data interpolated): for
