@@ -26,6 +26,8 @@ dependencies = [
   "pydantic>=2.12,<3",
   "pydantic-settings>=2.14.2,<3",
   "asyncssh>=2.23.0,<3",
+  "asyncpg>=0.32,<1",
+  "cryptography>=50.0.0,<51",
   "uvicorn>=0.34,<1",
   "starlette>=1.3.0,<2",
   "anyio>=4.10,<5",
@@ -33,8 +35,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Kept as an empty alias so `pip install "relay-shell[http]"` in older notes still works:
-# `mcp>=2` already depends on PyJWT[crypto] and asyncssh on cryptography, and nothing in
-# `src/` imports either directly.
+# `mcp>=2` already depends on PyJWT[crypto].
 http = []
 dev = [
   "pytest>=8.3,<10",
@@ -50,7 +51,6 @@ dev = [
   "coverage[toml]>=7.6,<8",
   "pre-commit>=4.0,<5",
   "PyJWT>=2.15.0,<3",
-  "cryptography>=50.0.0,<51",
 ]
 
 [project.scripts]

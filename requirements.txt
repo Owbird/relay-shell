@@ -8,6 +8,7 @@ mcp==2.3.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 asyncssh==2.24.2
+asyncpg==0.32.0
 uvicorn==0.55.0
 starlette==1.10.0
 anyio==4.16.0
